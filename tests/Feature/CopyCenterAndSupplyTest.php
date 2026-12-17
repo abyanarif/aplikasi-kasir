@@ -81,9 +81,9 @@ class CopyCenterAndSupplyTest extends TestCase
         // 2. Open cash shift for cashier
         $shift = CashShift::create([
             'user_id' => $this->cashier->id,
-            'started_at' => now(),
+            'opened_at' => now(),
             'opening_cash' => 100000,
-            'expected_closing_cash' => 100000,
+            'system_expected_cash' => 100000,
             'status' => 'open',
         ]);
 
@@ -108,7 +108,7 @@ class CopyCenterAndSupplyTest extends TestCase
         $this->assertEquals(0, $service->refresh()->stock);
 
         // 5. Verify expected closing cash is increased
-        $this->assertEquals(120000, $shift->refresh()->expected_closing_cash);
+        $this->assertEquals(120000, $shift->refresh()->system_expected_cash);
     }
 
     public function test_it_allows_admin_to_log_internal_supply_usage_which_decrements_stock()
@@ -217,5 +217,143 @@ class CopyCenterAndSupplyTest extends TestCase
         $this->assertEquals(4000, $stats['cogs']);
         $this->assertEquals(80000, $stats['operational_expenses']);
         $this->assertEquals(-78000, $stats['net_profit']);
+    }
+
+    public function test_it_generates_collision_resistant_invoice_number_and_decrements_stock_safely()
+    {
+        // 1. Create a physical product
+        $product = Product::create([
+            'category_id' => $this->category->id,
+            'name' => 'Buku Tulis',
+            'barcode' => '8990002',
+            'buying_price' => 3000,
+            'selling_price' => 5000,
+            'stock' => 10,
+            'min_stock_threshold' => 2,
+            'is_service' => false,
+        ]);
+
+        // 2. Open cash shift
+        $shift = CashShift::create([
+            'user_id' => $this->cashier->id,
+            'opened_at' => now(),
+            'opening_cash' => 100000,
+            'system_expected_cash' => 100000,
+            'status' => 'open',
+        ]);
+
+        $this->actingAs($this->cashier);
+
+        // 3. Checkout
+        $response = $this->postJson(route('cashier.checkout'), [
+            'cart' => [
+                [
+                    'id' => $product->id,
+                    'quantity' => 3,
+                    'selling_price' => 5000,
+                ],
+            ],
+            'paid_amount' => 15000,
+        ]);
+
+        $response->assertOk();
+        $response->assertJsonPath('success', true);
+
+        // Verify stock is decremented
+        $this->assertEquals(7, $product->refresh()->stock);
+
+        // Verify invoice number starts with INV- and has correct format
+        $invoiceNumber = $response->json('invoice_number');
+        $this->assertStringStartsWith('INV-', $invoiceNumber);
+        
+        // Assert matches regex for INV-YYYYMMDDHis-Microseconds-Random
+        $this->assertMatchesRegularExpression('/^INV-\d{14}-\d{6}-\d{4}$/', $invoiceNumber);
+    }
+
+    public function test_it_fails_checkout_if_physical_product_has_insufficient_stock()
+    {
+        // 1. Create a physical product with limited stock
+        $product = Product::create([
+            'category_id' => $this->category->id,
+            'name' => 'Buku Gambar',
+            'barcode' => '8990003',
+            'buying_price' => 5000,
+            'selling_price' => 8000,
+            'stock' => 2,
+            'min_stock_threshold' => 1,
+            'is_service' => false,
+        ]);
+
+        // 2. Open cash shift
+        $shift = CashShift::create([
+            'user_id' => $this->cashier->id,
+            'opened_at' => now(),
+            'opening_cash' => 100000,
+            'system_expected_cash' => 100000,
+            'status' => 'open',
+        ]);
+
+        $this->actingAs($this->cashier);
+
+        // 3. Checkout with quantity greater than stock
+        $response = $this->postJson(route('cashier.checkout'), [
+            'cart' => [
+                [
+                    'id' => $product->id,
+                    'quantity' => 3, // stock is 2
+                    'selling_price' => 8000,
+                ],
+            ],
+            'paid_amount' => 24000,
+        ]);
+
+        $response->assertStatus(422);
+        $response->assertJsonPath('success', false);
+        $response->assertJsonPath('message', 'Gagal memproses transaksi. Stok produk telah berubah atau tidak mencukupi di laci database. Silakan periksa kembali.');
+        
+        // Verify stock has not changed
+        $this->assertEquals(2, $product->refresh()->stock);
+    }
+
+    public function test_it_allows_admin_to_download_financial_export_in_excel_format()
+    {
+        // 1. Log internal supply usage and make a transaction to ensure we have data
+        $product = Product::create([
+            'category_id' => $this->category->id,
+            'name' => 'Pulpen Baru',
+            'barcode' => '8991001',
+            'buying_price' => 2000,
+            'selling_price' => 3000,
+            'stock' => 10,
+            'min_stock_threshold' => 2,
+        ]);
+
+        // Create transaction details
+        $transaction = Transaction::create([
+            'invoice_number' => 'INV-20260627-9999',
+            'user_id' => $this->admin->id,
+            'total_amount' => 3000,
+            'paid_amount' => 5000,
+            'change_amount' => 2000,
+            'status' => 'success',
+        ]);
+
+        $transaction->details()->create([
+            'product_id' => $product->id,
+            'quantity' => 1,
+            'buying_price' => 2000,
+            'selling_price' => 3000,
+            'subtotal' => 3000,
+        ]);
+
+        $this->actingAs($this->admin);
+
+        // 2. Hit the export financials route
+        $response = $this->get(route('admin.export-financials', [
+            'start_date' => today()->subDay()->toDateString(),
+            'end_date' => today()->addDay()->toDateString(),
+        ]));
+        $response->assertOk();
+        $response->assertHeader('content-disposition', 'attachment; filename=Laporan-Keuangan-' . today()->subDay()->format('Ymd') . '-to-' . today()->addDay()->format('Ymd') . '.xlsx');
     }
 }
