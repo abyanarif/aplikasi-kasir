@@ -136,14 +136,17 @@ Runs install, env copy, key generation, migrations, npm install, and build.
 
 ## Screenshots
 
-> Place screenshots in `docs/screenshots/` and open a PR to add them here.
+![Admin Dashboard](docs/screenshots/dashboard.png)
+*Admin dashboard — daily, weekly, and monthly profit stats with low-stock alerts*
 
-| Screen                            | Description                                     |
-| --------------------------------- | ----------------------------------------------- |
-| docs/screenshots/pos.png          | POS checkout with product search and cart       |
-| docs/screenshots/dashboard.png    | Admin dashboard with daily/weekly/monthly stats |
-| docs/screenshots/shift-close.png  | Shift close and cash reconciliation form        |
-| docs/screenshots/reports.png      | Profit report with date-range filter            |
+![POS Checkout](docs/screenshots/pos-checkout.png)
+*POS checkout — product grid with active cart showing quantities and subtotal*
+
+![Product Management](docs/screenshots/products.png)
+*Product & bundling management — price, stock, and low-stock indicators*
+
+![Profit Report](docs/screenshots/reports.png)
+*Profit report — revenue, COGS, operational costs, and net profit with date filter*
 
 ---
 
