@@ -1,0 +1,123 @@
+# ATK POS Permanent AI Context Anchor
+
+Use this file as the first source of truth before modifying this Laravel POS application. Keep responses and changes compatible with the deployment constraints below.
+
+## Project Identity
+
+- Application: offline ATK / stationery point-of-sale system for a small retail counter.
+- Framework: Laravel, Blade, Vite, Tailwind CSS, Alpine.js, Lucide icons.
+- Database: SQLite by default, stored locally under `database/database.sqlite`.
+- Primary users: `admin` and `cashier` roles.
+- Main workflows: login, open cash shift, POS checkout, transaction history/refund, product/category management, stock alerts, internal supply usage, profit reports.
+
+## Hard Deployment Constraints
+
+- Target environment is offline-first. Do not assume internet access at runtime.
+- Target machine is Windows x32 with bundled/local PHP under `php-32bit`; memory is constrained.
+- Optimize for low RAM: use pagination for admin lists and transaction/history screens. Existing convention is `paginate(15)`.
+- Avoid adding heavyweight queues, external services, remote APIs, or cloud dependencies unless explicitly requested.
+- Do not introduce features that require 64-bit PHP-only extensions or non-local infrastructure.
+- Keep generated assets/build output compatible with local Vite/Laravel usage.
+
+## Infrastructure Tuning Invariants
+
+- SQLite config in `config/database.php` is intentionally tuned for local POS concurrency:
+  - `busy_timeout` = `10000`
+  - `journal_mode` = `WAL`
+  - `synchronous` = `NORMAL`
+  - `transaction_mode` = `DEFERRED`
+- Preserve these SQLite settings unless a migration/deployment plan explicitly replaces SQLite.
+- The frontend lockdown script in `resources/views/layouts/app.blade.php` intentionally blocks right-click, F12, common dev-tools shortcuts, view-source, and save-page shortcuts. Treat it as a deployment requirement for cashier terminals.
+- External CDN scripts currently exist for Alpine.js and Lucide. Because runtime is offline-first, prefer bundling/local assets if touching frontend dependency loading.
+
+## Strict Business Rules
+
+### 1. Transaction Detail Price Locking Is Mandatory
+
+- Transaction details must snapshot prices at checkout time.
+- `transaction_details` stores both `buying_price` and `selling_price`; profit/COGS reports must use these stored values, not mutable product prices.
+- This fixes the retroactive COGS bug: changing `products.buying_price` later must not alter historical transaction profit.
+- Current implementation points:
+  - `app/Http/Controllers/POSController.php` validates cart selling price against the current product price, then writes `buying_price`, `selling_price`, and `subtotal` to `TransactionDetail`.
+  - `database/migrations/2026_06_14_000009_modify_transaction_details_table.php` renamed `price` to `selling_price` and added nullable `buying_price` for backward compatibility.
+  - `app/Http/Controllers/DashboardController.php` calculates COGS from `transaction_details.quantity * transaction_details.buying_price`.
+- Never calculate historical COGS from `products.buying_price` except as an explicit fallback for legacy/null historical rows.
+
+### 2. Cash Shift Journals Are Enforced
+
+- Cashiers must have an open cash shift before serving POS transactions.
+- Open shift records opening cash and initializes expected closing cash.
+- Each successful checkout increments the active shift's `expected_closing_cash` by the transaction total.
+- Close shift records actual closing cash, difference, note, status `closed`, then logs the user out.
+- Current implementation points:
+  - `routes/web.php` wraps `/pos` and `/pos/checkout` in `shift` middleware.
+  - `app/Http/Middleware/EnforceOpenShift.php` redirects non-admin users without open shifts to `cashier.shift-setup` or returns JSON 422.
+  - `app/Http/Controllers/CashShiftController.php` handles open/close lifecycle.
+  - `database/migrations/2026_06_14_000007_create_cash_shifts_table.php` defines the journal fields.
+
+### 3. Retail Products vs Services Barcode Logic
+
+- Retail/stock products require barcode, stock, and minimum stock threshold.
+- Service products bypass barcode and stock requirements. Barcode is nullable by design.
+- Services must not decrement stock during checkout.
+- Current implementation points:
+  - `database/migrations/2026_06_18_000001_extend_products_table.php` makes `products.barcode` nullable and adds `is_internal_supply` and `is_service`.
+  - `app/Http/Controllers/InventoryController.php` uses `nullable|required_without:is_service` for barcode, stock, and threshold.
+  - `app/Http/Controllers/POSController.php` checks stock and decrements only when `!$product->is_service`.
+- Do not reintroduce a globally required barcode constraint unless service bypass is preserved.
+
+### 4. Internal Supply Usage Is Store Expense
+
+- Internal supplies are products marked `is_internal_supply` and consumed by the shop, not sold to customers.
+- Logging internal supply usage must decrement stock and create an `internal_supply_logs` row with product, user, quantity, and notes.
+- Profit reports treat internal supply usage as operational/store expense using `internal_supply_logs.quantity * products.buying_price`.
+- Current implementation points:
+  - `app/Http/Controllers/InternalSupplyController.php` validates only internal supply products, uses a DB transaction, locks the product row, decrements stock, and writes the log.
+  - `database/migrations/2026_06_18_000002_create_internal_supply_logs_table.php` defines the log table.
+  - `app/Http/Controllers/DashboardController.php` subtracts operational expenses from net profit.
+
+### 5. ProductObserver Stock Audit Trail Must Stay Active
+
+- Every product stock change should create a stock movement audit row.
+- Current implementation points:
+  - `app/Providers/AppServiceProvider.php` registers `ProductObserver`.
+  - `app/Observers/ProductObserver.php` listens for dirty `stock` changes and writes `StockMovement` records.
+  - Movement reference is inferred from route: POS sale, refund, internal supply, or manual dashboard adjustment.
+- If stock is updated through bulk queries that bypass Eloquent model events, manually create equivalent stock movement records or refactor to preserve observer behavior.
+
+## Architecture Map
+
+- Routes: `routes/web.php`.
+- Auth: `app/Http/Controllers/AuthController.php`.
+- POS checkout: `app/Http/Controllers/POSController.php`, `resources/views/pos/checkout.blade.php`.
+- Cash shifts: `app/Http/Controllers/CashShiftController.php`, `app/Http/Middleware/EnforceOpenShift.php`, `resources/views/pos/shift_setup.blade.php`.
+- Inventory/categories/bundles/low stock: `app/Http/Controllers/InventoryController.php`, `resources/views/admin/products/*`, `resources/views/admin/categories.blade.php`.
+- Internal supply: `app/Http/Controllers/InternalSupplyController.php`, `resources/views/admin/internal_supply/index.blade.php`.
+- Reports/dashboard: `app/Http/Controllers/DashboardController.php`, `resources/views/admin/dashboard.blade.php`, `resources/views/admin/reports.blade.php`.
+- Transaction/refund history: `app/Http/Controllers/TransactionController.php`.
+- Stock audit: `app/Observers/ProductObserver.php`, `app/Models/StockMovement.php`.
+- Layout/security script/navigation: `resources/views/layouts/app.blade.php`.
+
+## Development Rules For Future AI Sessions
+
+- Read this file before planning or editing.
+- Preserve the strict business rules above unless the user explicitly asks to redesign that rule and accepts the accounting/data impact.
+- Prefer small, local Laravel changes over new infrastructure.
+- Use database transactions for checkout, stock decrement, refunds, and internal supply logging.
+- Use Eloquent model updates where stock changes are intended to trigger `ProductObserver`.
+- Keep admin data tables paginated to protect 32-bit PHP memory.
+- Avoid loading all products/transactions into memory unless the dataset is demonstrably small and the user accepts the RAM tradeoff.
+- When adding reporting logic, distinguish historical transaction snapshots from current product master data.
+- When changing migrations, consider existing local SQLite data and backward compatibility.
+- Do not remove the SQLite WAL/busy timeout tuning or frontend dev-tools blocker without explicit approval.
+
+## Quick Verification Checklist
+
+- Checkout requires open shift for cashier.
+- Checkout writes `transaction_details.buying_price` and `transaction_details.selling_price` snapshots.
+- Service products can have null barcode and do not decrement stock.
+- Retail products still require barcode and stock fields.
+- Internal supply logging decrements stock and appears as operational expense.
+- Stock changes create stock movement audit rows.
+- Product/category/transaction/internal-supply lists remain paginated.
+- SQLite remains configured for WAL and `busy_timeout`.
